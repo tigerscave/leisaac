@@ -22,3 +22,11 @@ KITCHEN_WITH_HAMBURGER_CFG = AssetBaseCfg(
         usd_path=KITCHEN_WITH_HAMBURGER_USD_PATH,
     )
 )
+
+CHESS_USD_PATH = str(SCENES_ROOT / "chess" / "chess_scene.usda")
+
+CHESS_CFG = AssetBaseCfg(
+    spawn=sim_utils.UsdFileCfg(
+        usd_path=CHESS_USD_PATH,
+    )
+)
