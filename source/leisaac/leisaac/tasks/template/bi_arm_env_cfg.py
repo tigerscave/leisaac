@@ -4,6 +4,7 @@ from typing import Any
 import isaaclab.sim as sim_utils
 import numpy as np
 import torch
+from isaaclab_physx.physics import PhysxCfg
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
 from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.envs.mdp.recorders.recorders_cfg import (
@@ -199,8 +200,10 @@ class BiArmTaskEnvCfg(ManagerBasedRLEnvCfg):
         self.viewer.eye = (2.5, -1.0, 1.3)
         self.viewer.lookat = (3.6, -0.4, 1.0)
 
-        self.sim.physx.bounce_threshold_velocity = 0.01
-        self.sim.physx.friction_correlation_distance = 0.00625
+        self.sim.physics = PhysxCfg(
+            bounce_threshold_velocity=0.01,
+            friction_correlation_distance=0.00625,
+        )
         self.sim.render.enable_translucency = True
 
         self.scene.left_arm.init_state.pos = (3.4, -0.65, 0.89)

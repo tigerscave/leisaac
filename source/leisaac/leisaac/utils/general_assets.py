@@ -103,11 +103,10 @@ def get_all_joints_without_fixed(articulation_prim):
     return [joint for joint in joints if not is_fixed_joint(joint)]
 
 
-import isaacsim.core.utils.prims as prim_utils
 from isaaclab.assets.articulation import ArticulationCfg
 from isaaclab.assets.rigid_object import RigidObjectCfg
 from isaaclab.sim.spawners.spawner_cfg import RigidObjectSpawnerCfg
-from isaaclab.sim.utils import clone
+from isaaclab.sim.utils import clone, get_prim_at_path
 
 
 def match_specific_name(prim_path, specific_name_list, exlude_name_list):
@@ -123,7 +122,7 @@ def match_specific_name(prim_path, specific_name_list, exlude_name_list):
 
 @clone
 def spawn_from_prim_path(prim_path, spawn, translation, orientation):
-    return prim_utils.get_prim_at_path(prim_path)
+    return get_prim_at_path(prim_path)
 
 
 def parse_usd_and_create_subassets(usd_path, env_cfg, specific_name_list=None, exclude_name_list=None):

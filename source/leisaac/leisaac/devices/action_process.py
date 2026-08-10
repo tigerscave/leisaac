@@ -3,6 +3,7 @@ from typing import Any
 
 import isaaclab.envs.mdp as mdp
 import torch
+from isaaclab.controllers import DifferentialIKControllerCfg
 from leisaac.assets.robots.lerobot import SO101_FOLLOWER_USD_JOINT_LIMLITS
 
 
@@ -24,7 +25,7 @@ def init_action_cfg(action_cfg, device):
             asset_name="robot",
             joint_names=["shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"],
             body_name="gripper",
-            controller=mdp.DifferentialIKControllerCfg(command_type="pose", ik_method="dls", use_relative_mode=True),
+            controller=DifferentialIKControllerCfg(command_type="pose", ik_method="dls", use_relative_mode=True),
         )
         action_cfg.gripper_action = mdp.RelativeJointPositionActionCfg(
             asset_name="robot",
@@ -57,7 +58,7 @@ def init_action_cfg(action_cfg, device):
             asset_name="robot",
             joint_names=["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"],
             body_name="gripper",
-            controller=mdp.DifferentialIKControllerCfg(command_type="pose", ik_method="dls", use_relative_mode=False),
+            controller=DifferentialIKControllerCfg(command_type="pose", ik_method="dls", use_relative_mode=False),
         )
         action_cfg.gripper_action = mdp.JointPositionActionCfg(
             asset_name="robot",
@@ -69,7 +70,7 @@ def init_action_cfg(action_cfg, device):
             asset_name="robot",
             joint_names=["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"],
             body_name="gripper",
-            controller=mdp.DifferentialIKControllerCfg(command_type="pose", ik_method="dls", use_relative_mode=False),
+            controller=DifferentialIKControllerCfg(command_type="pose", ik_method="dls", use_relative_mode=False),
         )
         action_cfg.gripper_action = mdp.RelativeJointPositionActionCfg(
             asset_name="robot",
@@ -81,7 +82,7 @@ def init_action_cfg(action_cfg, device):
             asset_name="robot",
             joint_names=["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"],
             body_name="gripper",
-            controller=mdp.DifferentialIKControllerCfg(
+            controller=DifferentialIKControllerCfg(
                 command_type="pose", ik_method="dls", ik_params={"lambda_val": 0.04}
             ),
         )
@@ -96,7 +97,7 @@ def init_action_cfg(action_cfg, device):
             asset_name="left_arm",
             joint_names=["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"],
             body_name="gripper",
-            controller=mdp.DifferentialIKControllerCfg(
+            controller=DifferentialIKControllerCfg(
                 command_type="pose", ik_method="dls", ik_params={"lambda_val": 0.04}
             ),
         )
@@ -110,7 +111,7 @@ def init_action_cfg(action_cfg, device):
             asset_name="right_arm",
             joint_names=["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"],
             body_name="gripper",
-            controller=mdp.DifferentialIKControllerCfg(
+            controller=DifferentialIKControllerCfg(
                 command_type="pose", ik_method="dls", ik_params={"lambda_val": 0.04}
             ),
         )
