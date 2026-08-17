@@ -1,8 +1,17 @@
-from isaaclab.assets import AssetBaseCfg
+import isaaclab.sim as sim_utils
+from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
+from isaaclab.managers import ObservationTermCfg as ObsTerm
+from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
+from isaaclab.sensors import TiledCameraCfg
+from isaaclab.sim import schemas as sim_schemas
+from isaaclab.sim.spawners.from_files.from_files import spawn_from_usd
+from isaaclab.sim.utils import clone, get_current_stage
 from isaaclab.utils import configclass
 from leisaac.assets.robots.lerobot import SO101_FOLLOWER_CFG
 from leisaac.assets.scenes.kitchen import CHESS_CFG
+from pxr import Usd, UsdGeom, UsdPhysics
 
 from ..template import (
     SingleArmObservationsCfg,
@@ -13,6 +22,121 @@ from ..template import (
 from . import mdp
 
 
+@clone
+def _spawn_chess_piece(prim_path, cfg, translation=None, orientation=None):
+    """Spawn a chess-piece USD payload and apply UsdPhysics APIs at runtime.
+
+    The NVIDIA ArchVis chess piece USDs contain only geometry (no
+    ``PhysicsRigidBodyAPI``), so IsaacLab's default ``spawn_from_usd`` cannot
+    activate them as rigid bodies: :func:`modify_rigid_body_properties` no-ops
+    when the API is not already present. This wrapper first spawns the visuals
+    without physics, then applies ``RigidBodyAPI`` + ``MassAPI`` at the wrapping
+    Xform and ``CollisionAPI`` + ``MeshCollisionAPI`` (convex hull) on every
+    descendant Mesh, then replays the ``modify_*`` calls to write the property
+    values authored on the cfg.
+    """
+    rigid_props = cfg.rigid_props
+    mass_props = cfg.mass_props
+    coll_props = cfg.collision_props
+    # Suppress the (no-op) modify_* passes inside spawn_from_usd; we want to
+    # apply the APIs ourselves first so the subsequent modify_* passes hit.
+    cfg.rigid_props = None
+    cfg.mass_props = None
+    cfg.collision_props = None
+    try:
+        prim = spawn_from_usd(prim_path, cfg, translation, orientation)
+    finally:
+        cfg.rigid_props = rigid_props
+        cfg.mass_props = mass_props
+        cfg.collision_props = coll_props
+
+    stage = get_current_stage()
+    top_prim = stage.GetPrimAtPath(prim_path)
+    if not top_prim.IsValid():
+        return prim
+
+    if rigid_props is not None and not top_prim.HasAPI(UsdPhysics.RigidBodyAPI):
+        UsdPhysics.RigidBodyAPI.Apply(top_prim)
+    if mass_props is not None and not top_prim.HasAPI(UsdPhysics.MassAPI):
+        UsdPhysics.MassAPI.Apply(top_prim)
+    if coll_props is not None:
+        for descendant in Usd.PrimRange(top_prim):
+            if descendant == top_prim or not descendant.IsA(UsdGeom.Mesh):
+                continue
+            if not descendant.HasAPI(UsdPhysics.CollisionAPI):
+                UsdPhysics.CollisionAPI.Apply(descendant)
+            if not descendant.HasAPI(UsdPhysics.MeshCollisionAPI):
+                UsdPhysics.MeshCollisionAPI.Apply(descendant)
+            UsdPhysics.MeshCollisionAPI(descendant).CreateApproximationAttr("convexHull")
+
+    if rigid_props is not None:
+        sim_schemas.modify_rigid_body_properties(prim_path, rigid_props)
+    if mass_props is not None:
+        sim_schemas.modify_mass_properties(prim_path, mass_props)
+    if coll_props is not None:
+        sim_schemas.modify_collision_properties(prim_path, coll_props)
+
+    return prim
+
+# S3 payloads for the NVIDIA ArchVis chess piece meshes. These USDs are authored
+# in centimeters, so the spawn-time scale of 0.01 is required to bring them into
+# the stage's meter frame.
+_CHESS_ASSETS_ROOT = (
+    "https://omniverse-content-production.s3-us-west-2.amazonaws.com"
+    "/Assets/ArchVis/Residential/Entertainment/Games/ChessSet"
+)
+_PIECE_USD = {
+    "Chess_Rook": f"{_CHESS_ASSETS_ROOT}/Chess_Rook.usd",
+    "Chess_Knight": f"{_CHESS_ASSETS_ROOT}/Chess_Knight.usd",
+    "Chess_Bishop": f"{_CHESS_ASSETS_ROOT}/Chess_Bishop.usd",
+    "Chess_Queen": f"{_CHESS_ASSETS_ROOT}/Chess_Queen.usd",
+    "Chess_King": f"{_CHESS_ASSETS_ROOT}/Chess_King.usd",
+    "Chess_Pawn": f"{_CHESS_ASSETS_ROOT}/Chess_Pawn.usd",
+}
+
+# Board world pose is fixed in chess_scene.usda. Playing area starts at
+# (board_center - playing_extent / 2) after asymmetric borders.
+_BOARD_CX = 2.1662662029266357
+_BOARD_CY = 1.0557667016983032
+_BOARD_TOP_Z = 0.7620000243186951 + 0.028  # slab top surface
+_SQ_W = 0.036375  # x-direction square width (m)
+_SQ_L = 0.03950   # y-direction square length (m)
+_PLAY_X_MIN = _BOARD_CX - 0.1455  # 30.5cm - 2*0.7cm border, halved
+_PLAY_Y_MIN = _BOARD_CY - 0.158   # 35.0cm - 2*1.7cm border, halved
+
+
+def _square_world_xy(file_idx: int, rank_idx: int) -> tuple[float, float]:
+    """World XY of the centre of a square. file_idx 0..7 = a..h, rank_idx 0..7 = 1..8."""
+    return (
+        _PLAY_X_MIN + (file_idx + 0.5) * _SQ_W,
+        _PLAY_Y_MIN + (rank_idx + 0.5) * _SQ_L,
+    )
+
+
+def _piece_spawn(usd_path: str) -> sim_utils.UsdFileCfg:
+    return sim_utils.UsdFileCfg(
+        usd_path=usd_path,
+        scale=(0.01, 0.01, 0.01),
+        func=_spawn_chess_piece,
+        rigid_props=sim_utils.RigidBodyPropertiesCfg(
+            disable_gravity=False,
+            solver_position_iteration_count=8,
+            solver_velocity_iteration_count=1,
+        ),
+        mass_props=sim_utils.MassPropertiesCfg(mass=0.03),  # ~30 g wooden piece
+        collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=True),
+    )
+
+
+def _rigid_piece(usd_path: str, file_idx: int, rank_idx: int) -> RigidObjectCfg:
+    x, y = _square_world_xy(file_idx, rank_idx)
+    return RigidObjectCfg(
+        prim_path="{ENV_REGEX_NS}/" + usd_path.rsplit("/", 1)[-1].split(".")[0],
+        spawn=_piece_spawn(usd_path),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(x, y, _BOARD_TOP_Z)),
+    )
+
+
 @configclass
 class ChessSceneCfg(SingleArmTaskSceneCfg):
     """Scene configuration for the chess piece placement task."""
@@ -20,7 +144,6 @@ class ChessSceneCfg(SingleArmTaskSceneCfg):
     scene: AssetBaseCfg = CHESS_CFG.replace(prim_path="{ENV_REGEX_NS}/Scene")
 
     # Position and orient the SO-101 to match the pose baked into chess_scene.usda.
-    # Original quatd (w, x, y, z) = (0.7071, 0, 0, 0.7071) → XYZW in Isaac Lab 3.0 = (0, 0, 0.7071, 0.7071).
     robot = SO101_FOLLOWER_CFG.replace(
         prim_path="{ENV_REGEX_NS}/Robot",
         init_state=SO101_FOLLOWER_CFG.init_state.replace(
@@ -29,14 +152,68 @@ class ChessSceneCfg(SingleArmTaskSceneCfg):
         ),
     )
 
+    # Override the template wrist camera. Pose is inherited from the template
+    # default; adjust `offset.pos` / `offset.rot` here if the board is not
+    # centred in-frame during teleop.
+    wrist: TiledCameraCfg = TiledCameraCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/gripper/wrist_camera",
+        offset=TiledCameraCfg.OffsetCfg(
+            pos=(-0.001, 0.1, -0.04),
+            rot=(-0.404379, -0.912179, -0.0451242, 0.0486914),
+            convention="ros",
+        ),
+        data_types=["rgb"],
+        spawn=sim_utils.PinholeCameraCfg(
+            focal_length=24.0,
+            focus_distance=400.0,
+            horizontal_aperture=36.0,
+            clipping_range=(0.01, 5.0),
+            lock_camera=True,
+        ),
+        width=640,
+        height=480,
+        update_period=1 / 30.0,
+    )
+
+    # Seven pieces already visible in chess_scene.usda — now spawned individually
+    # so they carry RigidBody + Mass + Collision APIs and can be manipulated.
+    Chess_Rook: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Rook"], file_idx=0, rank_idx=0)   # a1
+    Chess_Knight: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Knight"], file_idx=1, rank_idx=0)  # b1
+    Chess_Bishop: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Bishop"], file_idx=2, rank_idx=0)  # c1
+    Chess_Queen: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Queen"], file_idx=3, rank_idx=0)  # d1
+    Chess_King: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_King"], file_idx=4, rank_idx=0)   # e1
+    Chess_Pawn: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Pawn"], file_idx=1, rank_idx=1)   # b2
+    # Second pawn spawned from the same USD but under a distinct prim name.
+    Chess_Pawn_01: RigidObjectCfg = RigidObjectCfg(
+        prim_path="{ENV_REGEX_NS}/Chess_Pawn_01",
+        spawn=_piece_spawn(_PIECE_USD["Chess_Pawn"]),
+        init_state=RigidObjectCfg.InitialStateCfg(
+            pos=(*_square_world_xy(0, 1), _BOARD_TOP_Z),  # a2
+        ),
+    )
+
 
 @configclass
 class ObservationsCfg(SingleArmObservationsCfg):
-    """Observations reuse the single-arm template. Chess pieces are not registered as
-    scene entities yet because the source USD authors them as pure Xforms with S3
-    payload references and no RigidBodyAPI. When physics is added to the chess
-    pieces in chess_scene.usda, extend this with per-piece subtask observations
-    using mdp.piece_grasped / mdp.piece_on_square."""
+    """Chess observations: template policy group + subtask group per piece."""
+
+    @configclass
+    class SubtaskCfg(ObsGroup):
+        """One `piece_grasped` observation per piece for downstream mimic / policy hooks."""
+
+        pick_rook = ObsTerm(func=mdp.piece_grasped, params={"object_cfg": SceneEntityCfg("Chess_Rook")})
+        pick_knight = ObsTerm(func=mdp.piece_grasped, params={"object_cfg": SceneEntityCfg("Chess_Knight")})
+        pick_bishop = ObsTerm(func=mdp.piece_grasped, params={"object_cfg": SceneEntityCfg("Chess_Bishop")})
+        pick_queen = ObsTerm(func=mdp.piece_grasped, params={"object_cfg": SceneEntityCfg("Chess_Queen")})
+        pick_king = ObsTerm(func=mdp.piece_grasped, params={"object_cfg": SceneEntityCfg("Chess_King")})
+        pick_pawn = ObsTerm(func=mdp.piece_grasped, params={"object_cfg": SceneEntityCfg("Chess_Pawn")})
+        pick_pawn_01 = ObsTerm(func=mdp.piece_grasped, params={"object_cfg": SceneEntityCfg("Chess_Pawn_01")})
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = False
+
+    subtask_terms: SubtaskCfg = SubtaskCfg()
 
 
 @configclass

@@ -1,0 +1,124 @@
+# leisaac Isaac Sim 6.0.0 / IsaacLab 3.0 migration
+# Branch: feat/isaac-sim-6.0
+# Status as of 2026-08-13: pick_orange and chess tasks both boot to teleop UI on 6.0.0.
+# Chess task now uses a custom in-USDA board (30.5 x 35.0 x 2.8 cm, asymmetric
+# borders) and spawns pieces as RigidObjects with individual physics APIs.
+
+## Environment
+- Isaac Sim 6.0.0: /home/ultra7-ubuntu/isaac-sim-standalone-6.0.0-linux-x86_64/
+- IsaacLab 3.0.0: /home/ultra7-ubuntu/IsaacLab/ (_isaac_sim -> Sim above)
+- Bundled Python: 3.12.13. No conda.
+- Editable install: `./isaaclab.sh -p -m pip install -e /home/ultra7-ubuntu/work/leisaac/source/leisaac`
+- Required env var: `LEISAAC_ASSETS_ROOT=/home/ultra7-ubuntu/work/leisaac/assets`
+  (leisaac's git-root asset detection resolves to IsaacLab's repo when cwd is IsaacLab; env var overrides.)
+
+## Test commands (both run to teleop UI without errors on keyboard device)
+
+Pick orange:
+```
+export LEISAAC_ASSETS_ROOT=/home/ultra7-ubuntu/work/leisaac/assets
+cd /home/ultra7-ubuntu/IsaacLab
+./isaaclab.sh -p /home/ultra7-ubuntu/work/leisaac/scripts/environments/teleoperation/teleop_se3_agent.py \
+    --task=LeIsaac-SO101-PickOrange-v0 --teleop_device=keyboard \
+    --num_envs=1 --device=cuda --enable_cameras
+```
+
+Chess (new):
+```
+export LEISAAC_ASSETS_ROOT=/home/ultra7-ubuntu/work/leisaac/assets
+cd /home/ultra7-ubuntu/IsaacLab
+./isaaclab.sh -p /home/ultra7-ubuntu/work/leisaac/scripts/environments/teleoperation/teleop_se3_agent.py \
+    --task=LeIsaac-SO101-Chess-v0 --teleop_device=keyboard \
+    --num_envs=1 --device=cuda --enable_cameras
+```
+
+Real arm on SO-ARM101 leader (Phase F):
+```
+export LEISAAC_ASSETS_ROOT=/home/ultra7-ubuntu/work/leisaac/assets
+cd /home/ultra7-ubuntu/IsaacLab
+./isaaclab.sh -p /home/ultra7-ubuntu/work/leisaac/scripts/environments/teleoperation/teleop_se3_agent.py \
+    --task=LeIsaac-SO101-Chess-v0 --teleop_device=so101leader \
+    --port=/dev/ttyACM0 --num_envs=1 --device=cuda --enable_cameras \
+    --record --dataset_file=./datasets/chess.hdf5
+```
+
+## API fixes applied (Phase D)
+
+| Old (2.x/5.1) | New (3.0/6.0) | Files |
+|---|---|---|
+| `from isaaclab.envs.mdp import ActionTermCfg` (via re-export) | `from isaaclab.managers import ActionTermCfg` | `tasks/template/mdp/__init__.py` |
+| `isaacsim.core.utils.prims.get_prim_at_path` | `isaaclab.sim.utils.get_prim_at_path` | `utils/general_assets.py` |
+| `self.sim.physx.foo = x` | `self.sim.physics = PhysxCfg(foo=x)` (from `isaaclab_physx.physics`) | 5 template env cfgs |
+| `mdp.DifferentialIKControllerCfg` | `isaaclab.controllers.DifferentialIKControllerCfg` | `devices/action_process.py` |
+| `asset.data.<state>` (returned Tensor) | Now returns `ProxyArray` (Warp-backed). Use `.torch` for math that hits `.to(Tensor)`, e.g. `data.root_pos_w.torch` | `enhance/envs/mdp/observations.py`, `utils/env_utils.py` |
+| `write_joint_effort_limit_to_sim(limits=shape(N,), joint_ids=[...])` | limits must be shape (N, J), joint_ids shape (J,) | `utils/env_utils.py` |
+| `.to(env_arm._data.joint_effort_limits.device)` where device was Warp | Use `env_arm._data.<x>.torch.device` (torch device) | `utils/env_utils.py` |
+
+## Chess task (Phase E) — files added
+
+- `assets/scenes/chess/chess_scene.usda` — regenerated on 2026-08-13 from
+  `/tmp/gen_chess_scene.py`. Contains: EastRural table (S3 payload), ground
+  plane, custom chess board authored in-place (30.5 x 35.0 x 2.8 cm, static
+  collider), 32 light-square visual overlays, environment lighting, PhysicsScene.
+  Pieces are NOT authored here — they are spawned via `RigidObjectCfg` in
+  `chess_env_cfg.py`.
+- `assets/scenes/chess/Textures/` — copied verbatim (unused now that pieces
+  are Python-spawned; kept for reference).
+- `source/leisaac/leisaac/assets/scenes/kitchen.py` — `CHESS_USD_PATH` and
+  `CHESS_CFG`.
+- `source/leisaac/leisaac/tasks/chess/chess_env_cfg.py` — spawns 7 chess pieces
+  (Rook, Knight, Bishop, Queen, King on rank 1, two Pawns on rank 2) as
+  `RigidObjectCfg` via S3 `UsdFileCfg` with per-piece
+  `RigidBodyPropertiesCfg` + `MassPropertiesCfg(mass=0.03)` +
+  `CollisionPropertiesCfg`. Also overrides the template `wrist_camera` and
+  wires a `SubtaskCfg` with `mdp.piece_grasped` for each piece.
+- `/tmp/gen_chess_scene.py` — one-off USDA generator. Constants at top control
+  board dimensions, borders, colors. Re-run and copy into
+  `assets/scenes/chess/chess_scene.usda` if geometry needs to change.
+
+## Chess board geometry (2026-08-13)
+
+- Base slab: 30.5 x 35.0 x 2.8 cm (x, y, z), dark walnut display colour.
+  Static collider (`PhysicsCollisionAPI` on the Cube prim).
+- Borders (all four sides): 1.7 cm on the top/bottom edges (letter side,
+  along y) and 0.7 cm on the left/right edges (number side, along x).
+- Playing area: 29.1 x 31.6 cm. Squares are 3.6375 x 3.95 cm — NON-square
+  because the total board is rectangular. If the real board actually has
+  square squares, one of the border assumptions above is wrong; revisit
+  the `LETTER_BORDER` / `NUMBER_BORDER` constants in `gen_chess_scene.py`.
+- Board world pose (matches previous S3-board translate):
+  `(2.166266, 1.055767, 0.762000)`; top of slab at Z = 0.790.
+- File / rank convention used in `chess_env_cfg.py`:
+  `file_idx=0..7 → a..h`, `rank_idx=0..7 → 1..8`, rank 1 nearest the robot.
+
+## Remaining chess-task items
+
+1. **Camera framing not verified.** The wrist camera is now overridden per-task
+   but still uses the template's pose. Adjust `wrist.offset.pos` / `.rot` in
+   `ChessSceneCfg` after eyeballing the teleop viewport.
+2. **Robot init pose** was set to the pose baked into the SO101Chess USDA
+   (`(1.7505, 1.0319, 0.7362)`, quat `(0, 0, 0.707, 0.707)` in XYZW).
+3. Termination uses only `is_so101_at_rest_pose` — success is operator-signalled
+   by returning the arm to rest during teleop. Extending with per-piece
+   `piece_on_square` requires per-square target XY tables.
+
+## Not yet migrated (deferred)
+
+The following files still reference old APIs but are not needed for the
+pick_orange or chess tasks. They will break if exercised:
+
+- `enhance/envs/direct_rl_env.py:8` — `from isaacsim.core.simulation_manager import SimulationManager`
+- `enhance/assets/cloth_object/cloth_object.py:8,9` — `SingleClothPrim, SingleParticleSystem, SimulationManager`
+- Direct-RL / mimic variants of pick_orange — still on `isaacsim.core.*`
+
+Quaternion order flip (WXYZ → XYZW) has NOT been audited in leisaac's hand-rolled
+quat math. Any file that does explicit index access `[..., 0]` on a quaternion
+assuming w is at index 0 is a silent-bug risk. Search:
+`grep -rn "quat\[.*, 0\]\|quat\[.*, :\]" source/`
+
+## Regression guard
+
+The 5.1.0 stack (conda env `env_isaaclab`, Python 3.11) is untouched. `main`
+branch of leisaac still runs against `dependencies/IsaacLab` submodule at 2.x.
+To fall back: `git checkout main` inside leisaac, activate conda env, run the
+original command from your original session.
