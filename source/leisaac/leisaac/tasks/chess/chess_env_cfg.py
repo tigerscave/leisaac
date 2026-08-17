@@ -98,11 +98,19 @@ _PIECE_USD = {
 # (board_center - playing_extent / 2) after asymmetric borders.
 _BOARD_CX = 2.1662662029266357
 _BOARD_CY = 1.0557667016983032
-_BOARD_TOP_Z = 0.7620000243186951 + 0.028  # slab top surface
+_TABLE_TOP_Z = 0.7620000243186951  # table top surface (pieces sit here at start)
+_BOARD_TOP_Z = _TABLE_TOP_Z + 0.028  # slab top surface (goal squares live here)
 _SQ_W = 0.036375  # x-direction square width (m)
 _SQ_L = 0.03950   # y-direction square length (m)
 _PLAY_X_MIN = _BOARD_CX - 0.1455  # 30.5cm - 2*0.7cm border, halved
 _PLAY_Y_MIN = _BOARD_CY - 0.158   # 35.0cm - 2*1.7cm border, halved
+
+# Staging strip on the right (+Y) side of the board, between board edge (Y≈1.231)
+# and table edge (Y≈1.37). Pieces spawn here at reset; the arm must pick them
+# up and place them on their target squares.
+_STAGE_Y = 1.31
+_STAGE_X0 = _BOARD_CX - 0.135
+_STAGE_DX = 0.045
 
 
 def _square_world_xy(file_idx: int, rank_idx: int) -> tuple[float, float]:
@@ -111,6 +119,11 @@ def _square_world_xy(file_idx: int, rank_idx: int) -> tuple[float, float]:
         _PLAY_X_MIN + (file_idx + 0.5) * _SQ_W,
         _PLAY_Y_MIN + (rank_idx + 0.5) * _SQ_L,
     )
+
+
+def _stage_world_xy(slot: int) -> tuple[float, float]:
+    """World XY of the staging position for slot 0..6 on the +Y side of the board."""
+    return (_STAGE_X0 + slot * _STAGE_DX, _STAGE_Y)
 
 
 def _piece_spawn(usd_path: str) -> sim_utils.UsdFileCfg:
@@ -128,12 +141,11 @@ def _piece_spawn(usd_path: str) -> sim_utils.UsdFileCfg:
     )
 
 
-def _rigid_piece(usd_path: str, file_idx: int, rank_idx: int) -> RigidObjectCfg:
-    x, y = _square_world_xy(file_idx, rank_idx)
+def _rigid_piece(usd_path: str, x: float, y: float, z: float = _TABLE_TOP_Z) -> RigidObjectCfg:
     return RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/" + usd_path.rsplit("/", 1)[-1].split(".")[0],
         spawn=_piece_spawn(usd_path),
-        init_state=RigidObjectCfg.InitialStateCfg(pos=(x, y, _BOARD_TOP_Z)),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(x, y, z)),
     )
 
 
@@ -147,7 +159,7 @@ class ChessSceneCfg(SingleArmTaskSceneCfg):
     robot = SO101_FOLLOWER_CFG.replace(
         prim_path="{ENV_REGEX_NS}/Robot",
         init_state=SO101_FOLLOWER_CFG.init_state.replace(
-            pos=(1.7505, 1.0319, 0.7362),
+            pos=(1.88418, 1.0319, 0.7362),
             rot=(0.0, 0.0, 0.7071068, 0.7071068),
         ),
     )
@@ -175,20 +187,48 @@ class ChessSceneCfg(SingleArmTaskSceneCfg):
         update_period=1 / 30.0,
     )
 
-    # Seven pieces already visible in chess_scene.usda — now spawned individually
-    # so they carry RigidBody + Mass + Collision APIs and can be manipulated.
-    Chess_Rook: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Rook"], file_idx=0, rank_idx=0)   # a1
-    Chess_Knight: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Knight"], file_idx=1, rank_idx=0)  # b1
-    Chess_Bishop: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Bishop"], file_idx=2, rank_idx=0)  # c1
-    Chess_Queen: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Queen"], file_idx=3, rank_idx=0)  # d1
-    Chess_King: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_King"], file_idx=4, rank_idx=0)   # e1
-    Chess_Pawn: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Pawn"], file_idx=1, rank_idx=1)   # b2
+    # Visible camera-body + lens meshes so the operator sees a physical camera
+    # attached to the gripper. Purely cosmetic (no collision, no rigid body) —
+    # the wrist_camera sensor above still owns the actual image capture.
+    # Frame convention assumed: +Y forward, +Z up on the gripper link. Tune
+    # `pos` / `rot` to match your real-camera mount.
+    wrist_camera_body: AssetBaseCfg = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/gripper/wrist_camera_body",
+        spawn=sim_utils.CuboidCfg(
+            size=(0.020, 0.030, 0.020),  # 20 x 30 x 20 mm body
+            visual_material=sim_utils.PreviewSurfaceCfg(
+                diffuse_color=(0.08, 0.08, 0.08), metallic=0.4, roughness=0.4
+            ),
+        ),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.02, 0.03)),
+    )
+    wrist_camera_lens: AssetBaseCfg = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/gripper/wrist_camera_lens",
+        spawn=sim_utils.CylinderCfg(
+            radius=0.007,
+            height=0.008,
+            axis="Y",  # lens cylinder axis along forward
+            visual_material=sim_utils.PreviewSurfaceCfg(
+                diffuse_color=(0.02, 0.02, 0.02), metallic=0.6, roughness=0.2
+            ),
+        ),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.039, 0.03)),
+    )
+
+    # Seven pieces start staged on the +Y side of the board (off-board on the
+    # table). The task is to pick each up and place it on its target square.
+    Chess_Rook: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Rook"], *_stage_world_xy(0))
+    Chess_Knight: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Knight"], *_stage_world_xy(1))
+    Chess_Bishop: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Bishop"], *_stage_world_xy(2))
+    Chess_Queen: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Queen"], *_stage_world_xy(3))
+    Chess_King: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_King"], *_stage_world_xy(4))
+    Chess_Pawn: RigidObjectCfg = _rigid_piece(_PIECE_USD["Chess_Pawn"], *_stage_world_xy(5))
     # Second pawn spawned from the same USD but under a distinct prim name.
     Chess_Pawn_01: RigidObjectCfg = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/Chess_Pawn_01",
         spawn=_piece_spawn(_PIECE_USD["Chess_Pawn"]),
         init_state=RigidObjectCfg.InitialStateCfg(
-            pos=(*_square_world_xy(0, 1), _BOARD_TOP_Z),  # a2
+            pos=(*_stage_world_xy(6), _TABLE_TOP_Z),
         ),
     )
 
@@ -231,4 +271,4 @@ class ChessEnvCfg(SingleArmTaskEnvCfg):
 
     terminations: TerminationsCfg = TerminationsCfg()
 
-    task_description: str = "Place chess pieces on the correct squares, then reset the arm to rest state."
+    task_description: str = "Pick chess pieces from the staging area beside the board and place them on their target squares."
