@@ -20,6 +20,14 @@ SO101_FOLLOWER_CFG = ArticulationCfg(
             solver_velocity_iteration_count=4,
             fix_root_link=True,
         ),
+        # Tighten PhysX offsets across every collider on the arm. Defaults
+        # (~2 cm contact_offset, ~0.5 mm rest_offset) leave a visible air gap
+        # between the gripper fingertips and small objects (chess pieces,
+        # cubes). Applied via apply_nested to all descendant colliders.
+        collision_props=sim_utils.CollisionPropertiesCfg(
+            contact_offset=0.001,
+            rest_offset=0.0,
+        ),
     ),
     init_state=ArticulationCfg.InitialStateCfg(
         pos=(2.2, -0.61, 0.89),
