@@ -1,11 +1,19 @@
 import isaaclab.sim as sim_utils
-from isaaclab.assets import AssetBaseCfg
+from isaaclab.assets import AssetBaseCfg, DeformableObjectCfg
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
+from isaaclab.managers import ObservationTermCfg as ObsTerm
+from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
+from isaaclab.sim import schemas as sim_schemas
 from isaaclab.sim.spawners.from_files.from_files import spawn_from_usd
+from isaaclab.sim.spawners.materials.physics_materials_cfg import (
+    SurfaceDeformableBodyMaterialBaseCfg,
+)
 from isaaclab.sim.utils import bind_physics_material, clone, get_current_stage
 from isaaclab.utils import configclass
 from leisaac.assets.robots.lerobot import SO101_FOLLOWER_CFG
 from leisaac.assets.scenes.kitchen import PACKAGE_PICKUP_CFG
+from leisaac.utils.constant import ASSETS_ROOT
 from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
 from ..template import (
@@ -16,6 +24,8 @@ from ..template import (
 )
 from . import mdp
 
+
+_BAG_USD_PATH = f"{ASSETS_ROOT}/ImageToStl.com_bag.usdz"
 
 # PhysX contact / rest offsets to force onto every collider under the arm.
 # The arm's authored USD ships with default (~2 cm) contact offsets, and
@@ -35,8 +45,8 @@ def _spawn_so101_with_collision_fixes(prim_path, cfg, translation=None, orientat
           offset, producing a huge air gap between the fingertip and any
           object it "touches".
       (b) The `gripper_with_camera` mount payload has visible mesh geometry
-          but no CollisionAPI, so soft objects phase straight through the
-          camera housing.
+          but no CollisionAPI, so the deformable bag phases straight through
+          the camera housing.
 
     We walk every descendant Mesh under the arm's top prim, add
     CollisionAPI + MeshCollisionAPI (convex hull) where missing, then apply
@@ -78,154 +88,71 @@ def _spawn_so101_with_collision_fixes(prim_path, cfg, translation=None, orientat
 
     return prim
 
-
-# Shared physics material for the pillows. High friction + zero restitution so
-# the gripper doesn't slip on the convex-hull collider and the pillow doesn't
-# bounce out of the tray. `friction_combine_mode="max"` forces this material's
-# coefficient to win over the SO-101 gripper's default (~0.5).
-_PILLOW_PHYS_MAT_PATH = "/World/PhysicsMaterials/pillow_material"
-_PILLOW_PHYS_MAT_CFG = sim_utils.RigidBodyMaterialCfg(
-    static_friction=1.4,
-    dynamic_friction=1.2,
-    restitution=0.0,
-    friction_combine_mode="max",
-    restitution_combine_mode="min",
-)
-
-
-def _ensure_pillow_material(stage) -> str:
-    if not stage.GetPrimAtPath(_PILLOW_PHYS_MAT_PATH).IsValid():
-        _PILLOW_PHYS_MAT_CFG.func(_PILLOW_PHYS_MAT_PATH, _PILLOW_PHYS_MAT_CFG)
-    return _PILLOW_PHYS_MAT_PATH
-
-
-def _set_collision_enabled(prim, enabled: bool) -> None:
-    attr = prim.GetAttribute("physics:collisionEnabled")
-    if not attr or not attr.HasAuthoredValue():
-        prim.CreateAttribute("physics:collisionEnabled", Sdf.ValueTypeNames.Bool).Set(enabled)
-    else:
-        attr.Set(enabled)
-
-
-# Pillow mass, in kg. Applied as `physics:mass` on the pillow Xform's MassAPI.
-_PILLOW_MASS = 0.15
-_TRAY_KEYWORD = "ServingTray"
-_PILLOW_KEYWORD = "Pillow_"
+# Pose the bag on the table where the user authored it in scene.usda. Move it
+# to the opposite side to complete the L<->R task.
+_BAG_INIT_POS = (2.070946455001831, 1.044126272201538, 0.9854090936936193)
+_BAG_INIT_ROT = (0.70710677, 0.70710677, 0.0, 0.0)
 
 
 @clone
-def _spawn_scene_with_physics(prim_path, cfg, translation=None, orientation=None):
-    """Spawn the task scene USDA and inject the physics scene.usda leaves out.
+def _spawn_bag_deformable(prim_path, cfg, translation=None, orientation=None):
+    """Spawn the multi-mesh bag USDZ and apply the deformable schema.
 
-    The .usda is pure geometry (so it opens cleanly in the Isaac Sim GUI for
-    layout editing). Two physics fixes get applied at runtime here:
-
-      1. **Serving trays.** The ArchVis ServingTray payload ships with no
-         CollisionAPI at all -- pillows would drop straight through. We add
-         a triangle-mesh (concave) collider to every mesh under a
-         `ServingTray*` prim; a convex-hull approximation would seal the
-         tray shut.
-
-      2. **Pillows.** Each `Pillow_XX` prim references a pure-geometry
-         payload. We apply RigidBodyAPI + MassAPI on the Xform, then
-         CollisionAPI + MeshCollisionAPI (convex hull) on the child Mesh,
-         and bind a high-friction physics material so the gripper doesn't
-         slip. Convex hull inflates the pillow slightly but is the only
-         approximation that works on a dynamic rigid body (triangle-mesh
-         colliders must be static).
-
-    Note that rigid convex-hull pillows won't visibly deform under the
-    gripper -- if you want a squishy pillow, the fix is a
-    `DeformableObjectCfg`, not scene-level physics injection.
+    IsaacLab's deformable schema (`define_deformable_body_properties`) hard-fails
+    when more than one `Mesh` prim exists under the target path. The ImageToStl
+    bag USDZ contains two Mesh prims (mesh0 + mesh1). We suppress the built-in
+    deformable pass, deactivate every mesh except the one with the most vertices
+    (assumed to be the outer bag surface), then re-run the schema on the single
+    remaining active Mesh.
     """
-    prim = spawn_from_usd(prim_path, cfg, translation, orientation)
+    deformable_props = cfg.deformable_props
+    physics_material = cfg.physics_material
+    # UsdFileCfg forbids mass_props on deformables; keep it off the base pass.
+    mass_props = cfg.mass_props
+    cfg.deformable_props = None
+    cfg.physics_material = None
+    cfg.mass_props = None
+    try:
+        prim = spawn_from_usd(prim_path, cfg, translation, orientation)
+    finally:
+        cfg.deformable_props = deformable_props
+        cfg.physics_material = physics_material
+        cfg.mass_props = mass_props
 
     stage = get_current_stage()
     top_prim = stage.GetPrimAtPath(prim_path)
     if not top_prim.IsValid():
         return prim
 
-    material_path = _ensure_pillow_material(stage)
+    mesh_prims = [p for p in Usd.PrimRange(top_prim) if p.IsA(UsdGeom.Mesh)]
+    if len(mesh_prims) > 1:
+        def _vertex_count(p):
+            pts = UsdGeom.Mesh(p).GetPointsAttr().Get()
+            return len(pts) if pts is not None else 0
 
-    for descendant in Usd.PrimRange(top_prim):
-        if descendant == top_prim:
-            continue
-        path_str = descendant.GetPath().pathString
+        mesh_prims.sort(key=_vertex_count, reverse=True)
+        for extra in mesh_prims[1:]:
+            extra.SetActive(False)
 
-        # (1) Serving trays: concave collider on every mesh underneath.
-        if _TRAY_KEYWORD in path_str and descendant.IsA(UsdGeom.Mesh):
-            if not descendant.HasAPI(UsdPhysics.CollisionAPI):
-                UsdPhysics.CollisionAPI.Apply(descendant)
-            if not descendant.HasAPI(UsdPhysics.MeshCollisionAPI):
-                UsdPhysics.MeshCollisionAPI.Apply(descendant)
-            UsdPhysics.MeshCollisionAPI(descendant).CreateApproximationAttr("none")
-            _set_collision_enabled(descendant, True)
-            continue
+    if deformable_props is not None:
+        deformable_type = (
+            "surface" if isinstance(physics_material, SurfaceDeformableBodyMaterialBaseCfg) else "volume"
+        )
+        sim_schemas.define_deformable_body_properties(prim_path, deformable_props, stage, deformable_type)
 
-        # (2a) Pillow root: outer Xform directly under the scene prim,
-        # named `Pillow_XX`. This is where the rigid body + mass live.
-        if (
-            descendant.GetName().startswith(_PILLOW_KEYWORD)
-            and descendant.GetParent() == top_prim
-        ):
-            if not descendant.HasAPI(UsdPhysics.RigidBodyAPI):
-                UsdPhysics.RigidBodyAPI.Apply(descendant)
-                # Bump PhysX iteration counts to damp convex-hull grasp jitter.
-                descendant.CreateAttribute(
-                    "physxRigidBody:solverPositionIterationCount", Sdf.ValueTypeNames.Int
-                ).Set(16)
-                descendant.CreateAttribute(
-                    "physxRigidBody:solverVelocityIterationCount", Sdf.ValueTypeNames.Int
-                ).Set(4)
-                descendant.CreateAttribute(
-                    "physxRigidBody:sleepThreshold", Sdf.ValueTypeNames.Float
-                ).Set(0.005)
-                descendant.CreateAttribute(
-                    "physxRigidBody:stabilizationThreshold", Sdf.ValueTypeNames.Float
-                ).Set(0.001)
-            if not descendant.HasAPI(UsdPhysics.MassAPI):
-                UsdPhysics.MassAPI.Apply(descendant)
-                descendant.CreateAttribute("physics:mass", Sdf.ValueTypeNames.Float).Set(_PILLOW_MASS)
-            continue
-
-        # (2b) Pillow mesh: convex-hull collider + shared friction material.
-        if _PILLOW_KEYWORD in path_str and descendant.IsA(UsdGeom.Mesh):
-            if not descendant.HasAPI(UsdPhysics.CollisionAPI):
-                UsdPhysics.CollisionAPI.Apply(descendant)
-            if not descendant.HasAPI(UsdPhysics.MeshCollisionAPI):
-                UsdPhysics.MeshCollisionAPI.Apply(descendant)
-            UsdPhysics.MeshCollisionAPI(descendant).CreateApproximationAttr("convexHull")
-            _set_collision_enabled(descendant, True)
-            # Tight offsets so the pillow rests flush against the fingertips.
-            if "PhysxCollisionAPI" not in descendant.GetAppliedSchemas():
-                descendant.AddAppliedSchema("PhysxCollisionAPI")
-            descendant.CreateAttribute(
-                "physxCollision:contactOffset", Sdf.ValueTypeNames.Float
-            ).Set(0.001)
-            descendant.CreateAttribute(
-                "physxCollision:restOffset", Sdf.ValueTypeNames.Float
-            ).Set(0.0)
-            bind_physics_material(descendant.GetPath(), material_path)
-            continue
+    if physics_material is not None:
+        material_path = f"{prim_path}/physics_material"
+        physics_material.func(material_path, physics_material)
+        bind_physics_material(prim_path, material_path, stage=stage)
 
     return prim
 
 
 @configclass
 class PackagePickupSceneCfg(SingleArmTaskSceneCfg):
-    """Scene configuration for the pillow-into-tray pickup task.
+    """Scene configuration for the left<->right package pickup task."""
 
-    The pillows and serving trays live in `assets/scenes/chess/scene.usda`
-    as pure geometry (drag them around in the Isaac Sim GUI to reposition).
-    Rigid-body + collision + material physics is injected at spawn time by
-    `_spawn_scene_with_physics` so the .usda stays a clean, GUI-friendly
-    layout file.
-    """
-
-    scene: AssetBaseCfg = PACKAGE_PICKUP_CFG.replace(
-        prim_path="{ENV_REGEX_NS}/Scene",
-        spawn=PACKAGE_PICKUP_CFG.spawn.replace(func=_spawn_scene_with_physics),
-    )
+    scene: AssetBaseCfg = PACKAGE_PICKUP_CFG.replace(prim_path="{ENV_REGEX_NS}/Scene")
 
     # Same SO-101 mount pose that worked for chess, plus a local spawn override
     # that walks every descendant collider and tightens contact / rest offsets
@@ -240,17 +167,55 @@ class PackagePickupSceneCfg(SingleArmTaskSceneCfg):
         ),
     )
 
+    # Deformable bag. Tune `youngs_modulus` (stiffer -> holds shape; softer ->
+    # collapses under gripper) after the first teleop test. FEM mesh resolution
+    # is no longer configurable in the installed isaaclab_physx build; PhysX
+    # picks it automatically. Mass goes on `deformable_props.mass` (not
+    # `mass_props`) — the built-in deformable spawner rejects the latter.
+    Package = DeformableObjectCfg(
+        prim_path="{ENV_REGEX_NS}/Package",
+        spawn=sim_utils.UsdFileCfg(
+            usd_path=_BAG_USD_PATH,
+            func=_spawn_bag_deformable,
+            deformable_props=sim_utils.DeformableBodyPropertiesCfg(
+                rest_offset=0.0,
+                contact_offset=0.00005,
+                solver_position_iteration_count=16,
+                self_collision=False,
+                mass=0.1,
+            ),
+            physics_material=sim_utils.DeformableBodyMaterialCfg(
+                # Soft package around fabric: allow big shape change under the
+                # gripper. Low Young's modulus = squishy; low Poisson's ratio
+                # lets volume compress (i.e. the bag flattens instead of
+                # ballooning). High friction so the gripper doesn't slip.
+                youngs_modulus=5e4,
+                poissons_ratio=0.15,
+                dynamic_friction=0.9,
+                elasticity_damping=0.05,
+            ),
+        ),
+        init_state=DeformableObjectCfg.InitialStateCfg(
+            pos=_BAG_INIT_POS,
+            rot=_BAG_INIT_ROT,
+        ),
+        debug_vis=False,
+    )
+
 
 @configclass
 class ObservationsCfg(SingleArmObservationsCfg):
-    """Template policy group only; no per-pillow subtasks.
+    """Template policy group + a single package-grasped subtask signal."""
 
-    The pillows are static prims in scene.usda (with physics injected at
-    spawn), not tracked as `RigidObjectCfg` entities, so we cannot expose
-    per-pillow grasp signals via `SceneEntityCfg`. Task success is decided
-    by the "arm returned to rest pose" termination alone, which is enough
-    for teleop-and-record workflows.
-    """
+    @configclass
+    class SubtaskCfg(ObsGroup):
+        pick_package = ObsTerm(func=mdp.package_grasped, params={"object_cfg": SceneEntityCfg("Package")})
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = False
+
+    subtask_terms: SubtaskCfg = SubtaskCfg()
 
 
 @configclass
@@ -260,7 +225,7 @@ class TerminationsCfg(SingleArmTerminationsCfg):
 
 @configclass
 class PackagePickupEnvCfg(SingleArmTaskEnvCfg):
-    """Configuration for the pillow pickup environment."""
+    """Configuration for the package pickup environment."""
 
     scene: PackagePickupSceneCfg = PackagePickupSceneCfg(env_spacing=8.0)
 
@@ -268,11 +233,4 @@ class PackagePickupEnvCfg(SingleArmTaskEnvCfg):
 
     terminations: TerminationsCfg = TerminationsCfg()
 
-    task_description: str = "Pick up each pillow and place it inside a ServingTray."
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        # Same 240 Hz physics tick as the chess task -- convex-hull colliders
-        # around a soft grasp target are noisy at the default 60 Hz.
-        self.sim.dt = 1.0 / 240.0
-        self.decimation = 4
+    task_description: str = "Pick up the plastic package and move it from one side of the table to the other."
