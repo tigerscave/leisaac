@@ -4,16 +4,11 @@ from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
-from isaaclab.sim import schemas as sim_schemas
 from isaaclab.sim.spawners.from_files.from_files import spawn_from_usd
-from isaaclab.sim.spawners.materials.physics_materials_cfg import (
-    SurfaceDeformableBodyMaterialBaseCfg,
-)
 from isaaclab.sim.utils import bind_physics_material, clone, get_current_stage
 from isaaclab.utils import configclass
 from leisaac.assets.robots.lerobot import SO101_FOLLOWER_CFG
 from leisaac.assets.scenes.kitchen import PACKAGE_PICKUP_CFG
-from leisaac.utils.constant import ASSETS_ROOT
 from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
 from ..template import (
@@ -219,60 +214,20 @@ def _spawn_scene_with_physics(prim_path, cfg, translation=None, orientation=None
     return prim
 
 
-# Pillow_01 is spawned as a volume deformable body from Pillow_01.usda. That
-# file contains a single Mesh under Root/Pillow_01, so no multi-mesh workaround
-# is needed (unlike the old bag USDZ). Volume (not surface) deformable: a
-# pillow is a squishy blob, not a thin shell.
-_PILLOW_01_USD = f"{ASSETS_ROOT}/scenes/chess/Pillow_01.usda"
-# Mirror Pillow_02's authored X/Z (from scene.usda), with Y forced to 1.0 so
-# the two pillows sit on the same X/Z line but the deformable one is on the
-# arm side. Update these if you drag Pillow_02 in the GUI.
-_PILLOW_01_INIT_POS = (1.8736472600158607, 1.0, 0.6099784787282122)
+# Deformable Pillow_01 is a low-poly cuboid, not the authored Pillow_01.usda
+# mesh. Reason: Pillow_01.usda has ~10.8k vertices, and volume tetrahedralization
+# on that many verts hangs PhysX indefinitely at spawn (observed 3x). A
+# MeshCuboidCfg produces a proper 8-vertex trimesh box that tetrahedralizes in
+# microseconds, still behaves like a squishy pillow under the gripper, and
+# renders as a colored block (change `visual_material` below if you want a
+# different look).
+#
+# Dimensions: 14 cm x 8 cm x 6 cm -- pillow-ish proportions, small enough for
+# the SO-101 to grasp. Z spawn is table_top (0.762) + half-height (0.03) + 5 cm
+# air gap so gravity settles it cleanly onto the table.
+_PILLOW_01_SIZE = (0.14, 0.08, 0.06)
+_PILLOW_01_INIT_POS = (1.8736472600158607, 1.0, 0.85)
 _PILLOW_01_INIT_ROT = (1.0, 0.0, 0.0, 0.0)
-
-
-@clone
-def _spawn_pillow_deformable(prim_path, cfg, translation=None, orientation=None):
-    """Spawn Pillow_01.usda and apply the volume deformable schema.
-
-    Same shape of workaround as the old bag `_spawn_bag_deformable`:
-    IsaacLab's built-in spawner cannot apply deformable APIs on top of a
-    pre-scaled Xform without extra work, so we suppress `deformable_props`
-    / `physics_material` / `mass_props` on the initial `spawn_from_usd`,
-    then apply the schema and material ourselves. Pillow_01.usda only has
-    a single Mesh, so we skip the multi-mesh deactivation that the bag
-    needed.
-    """
-    deformable_props = cfg.deformable_props
-    physics_material = cfg.physics_material
-    mass_props = cfg.mass_props
-    cfg.deformable_props = None
-    cfg.physics_material = None
-    cfg.mass_props = None
-    try:
-        prim = spawn_from_usd(prim_path, cfg, translation, orientation)
-    finally:
-        cfg.deformable_props = deformable_props
-        cfg.physics_material = physics_material
-        cfg.mass_props = mass_props
-
-    stage = get_current_stage()
-    top_prim = stage.GetPrimAtPath(prim_path)
-    if not top_prim.IsValid():
-        return prim
-
-    if deformable_props is not None:
-        deformable_type = (
-            "surface" if isinstance(physics_material, SurfaceDeformableBodyMaterialBaseCfg) else "volume"
-        )
-        sim_schemas.define_deformable_body_properties(prim_path, deformable_props, stage, deformable_type)
-
-    if physics_material is not None:
-        material_path = f"{prim_path}/physics_material"
-        physics_material.func(material_path, physics_material)
-        bind_physics_material(prim_path, material_path, stage=stage)
-
-    return prim
 
 
 @configclass
@@ -315,10 +270,8 @@ class PackagePickupSceneCfg(SingleArmTaskSceneCfg):
     # rather than collapsing flat.
     Pillow_01: DeformableObjectCfg = DeformableObjectCfg(
         prim_path="{ENV_REGEX_NS}/Pillow_01",
-        spawn=sim_utils.UsdFileCfg(
-            usd_path=_PILLOW_01_USD,
-            scale=(0.003, 0.003, 0.003),
-            func=_spawn_pillow_deformable,
+        spawn=sim_utils.MeshCuboidCfg(
+            size=_PILLOW_01_SIZE,
             deformable_props=sim_utils.DeformableBodyPropertiesCfg(
                 rest_offset=0.0,
                 contact_offset=0.0005,
@@ -335,6 +288,7 @@ class PackagePickupSceneCfg(SingleArmTaskSceneCfg):
                 dynamic_friction=0.9,
                 elasticity_damping=0.05,
             ),
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.85, 0.6, 0.6)),
         ),
         init_state=DeformableObjectCfg.InitialStateCfg(
             pos=_PILLOW_01_INIT_POS,
