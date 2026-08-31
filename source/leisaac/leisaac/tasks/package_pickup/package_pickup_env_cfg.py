@@ -1,11 +1,19 @@
 import isaaclab.sim as sim_utils
-from isaaclab.assets import AssetBaseCfg
+from isaaclab.assets import AssetBaseCfg, DeformableObjectCfg
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
+from isaaclab.managers import ObservationTermCfg as ObsTerm
+from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
+from isaaclab.sim import schemas as sim_schemas
 from isaaclab.sim.spawners.from_files.from_files import spawn_from_usd
+from isaaclab.sim.spawners.materials.physics_materials_cfg import (
+    SurfaceDeformableBodyMaterialBaseCfg,
+)
 from isaaclab.sim.utils import bind_physics_material, clone, get_current_stage
 from isaaclab.utils import configclass
 from leisaac.assets.robots.lerobot import SO101_FOLLOWER_CFG
 from leisaac.assets.scenes.kitchen import PACKAGE_PICKUP_CFG
+from leisaac.utils.constant import ASSETS_ROOT
 from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
 from ..template import (
@@ -211,15 +219,72 @@ def _spawn_scene_with_physics(prim_path, cfg, translation=None, orientation=None
     return prim
 
 
+# Pillow_01 is spawned as a volume deformable body from Pillow_01.usda. That
+# file contains a single Mesh under Root/Pillow_01, so no multi-mesh workaround
+# is needed (unlike the old bag USDZ). Volume (not surface) deformable: a
+# pillow is a squishy blob, not a thin shell.
+_PILLOW_01_USD = f"{ASSETS_ROOT}/scenes/chess/Pillow_01.usda"
+_PILLOW_01_INIT_POS = (1.95, 1.2, 0.65)
+_PILLOW_01_INIT_ROT = (1.0, 0.0, 0.0, 0.0)
+
+
+@clone
+def _spawn_pillow_deformable(prim_path, cfg, translation=None, orientation=None):
+    """Spawn Pillow_01.usda and apply the volume deformable schema.
+
+    Same shape of workaround as the old bag `_spawn_bag_deformable`:
+    IsaacLab's built-in spawner cannot apply deformable APIs on top of a
+    pre-scaled Xform without extra work, so we suppress `deformable_props`
+    / `physics_material` / `mass_props` on the initial `spawn_from_usd`,
+    then apply the schema and material ourselves. Pillow_01.usda only has
+    a single Mesh, so we skip the multi-mesh deactivation that the bag
+    needed.
+    """
+    deformable_props = cfg.deformable_props
+    physics_material = cfg.physics_material
+    mass_props = cfg.mass_props
+    cfg.deformable_props = None
+    cfg.physics_material = None
+    cfg.mass_props = None
+    try:
+        prim = spawn_from_usd(prim_path, cfg, translation, orientation)
+    finally:
+        cfg.deformable_props = deformable_props
+        cfg.physics_material = physics_material
+        cfg.mass_props = mass_props
+
+    stage = get_current_stage()
+    top_prim = stage.GetPrimAtPath(prim_path)
+    if not top_prim.IsValid():
+        return prim
+
+    if deformable_props is not None:
+        deformable_type = (
+            "surface" if isinstance(physics_material, SurfaceDeformableBodyMaterialBaseCfg) else "volume"
+        )
+        sim_schemas.define_deformable_body_properties(prim_path, deformable_props, stage, deformable_type)
+
+    if physics_material is not None:
+        material_path = f"{prim_path}/physics_material"
+        physics_material.func(material_path, physics_material)
+        bind_physics_material(prim_path, material_path, stage=stage)
+
+    return prim
+
+
 @configclass
 class PackagePickupSceneCfg(SingleArmTaskSceneCfg):
     """Scene configuration for the pillow-into-tray pickup task.
 
-    The pillows and serving trays live in `assets/scenes/chess/scene.usda`
-    as pure geometry (drag them around in the Isaac Sim GUI to reposition).
-    Rigid-body + collision + material physics is injected at spawn time by
-    `_spawn_scene_with_physics` so the .usda stays a clean, GUI-friendly
-    layout file.
+    Two pillows with different physics:
+      - **Pillow_01** (deformable): spawned via `DeformableObjectCfg` from
+        `Pillow_01.usda`. Visibly squishes under the gripper.
+      - **Pillow_02** (rigid convex hull): lives in `scene.usda` as pure
+        geometry; `_spawn_scene_with_physics` injects RigidBody + collider
+        at spawn. Cheaper to simulate but doesn't deform.
+
+    Serving trays live in `scene.usda` too; the same hook adds triangle-mesh
+    (concave) colliders so pillows rest inside instead of falling through.
     """
 
     scene: AssetBaseCfg = PACKAGE_PICKUP_CFG.replace(
@@ -240,17 +305,63 @@ class PackagePickupSceneCfg(SingleArmTaskSceneCfg):
         ),
     )
 
+    # Volume deformable Pillow_01. Tune `youngs_modulus` after the first teleop
+    # test (stiffer -> holds shape; softer -> collapses under gripper). Mass on
+    # `deformable_props.mass`, not `mass_props` -- the deformable spawner
+    # rejects the latter. Higher Poisson's ratio to keep pillow-like volume
+    # rather than collapsing flat.
+    Pillow_01: DeformableObjectCfg = DeformableObjectCfg(
+        prim_path="{ENV_REGEX_NS}/Pillow_01",
+        spawn=sim_utils.UsdFileCfg(
+            usd_path=_PILLOW_01_USD,
+            scale=(0.003, 0.003, 0.003),
+            func=_spawn_pillow_deformable,
+            deformable_props=sim_utils.DeformableBodyPropertiesCfg(
+                rest_offset=0.0,
+                contact_offset=0.0005,
+                solver_position_iteration_count=16,
+                self_collision=False,
+                mass=0.15,
+            ),
+            physics_material=sim_utils.DeformableBodyMaterialCfg(
+                # Soft-pillow tuning: low Young's modulus so the pillow squishes
+                # under the gripper; moderate Poisson's ratio so volume is mostly
+                # preserved; high friction so the gripper doesn't slip.
+                youngs_modulus=5e4,
+                poissons_ratio=0.3,
+                dynamic_friction=0.9,
+                elasticity_damping=0.05,
+            ),
+        ),
+        init_state=DeformableObjectCfg.InitialStateCfg(
+            pos=_PILLOW_01_INIT_POS,
+            rot=_PILLOW_01_INIT_ROT,
+        ),
+        debug_vis=False,
+    )
+
 
 @configclass
 class ObservationsCfg(SingleArmObservationsCfg):
-    """Template policy group only; no per-pillow subtasks.
+    """Template policy group + a subtask signal for the deformable pillow.
 
-    The pillows are static prims in scene.usda (with physics injected at
-    spawn), not tracked as `RigidObjectCfg` entities, so we cannot expose
-    per-pillow grasp signals via `SceneEntityCfg`. Task success is decided
-    by the "arm returned to rest pose" termination alone, which is enough
-    for teleop-and-record workflows.
+    Only the deformable Pillow_01 exposes a grasp observation -- Pillow_02
+    lives inside scene.usda (not tracked as a separate SceneEntityCfg
+    entity), so we can't wire an ObsTerm to it. Grasp success on the rigid
+    pillow can be added later by promoting it to a RigidObjectCfg.
     """
+
+    @configclass
+    class SubtaskCfg(ObsGroup):
+        pick_pillow_01 = ObsTerm(
+            func=mdp.deformable_pillow_grasped, params={"object_cfg": SceneEntityCfg("Pillow_01")}
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = False
+
+    subtask_terms: SubtaskCfg = SubtaskCfg()
 
 
 @configclass
