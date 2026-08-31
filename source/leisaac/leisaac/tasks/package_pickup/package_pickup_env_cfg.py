@@ -4,14 +4,13 @@ from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
-from isaaclab.sim import schemas as sim_schemas
 from isaaclab.sim.spawners.from_files.from_files import spawn_from_usd
 from isaaclab.sim.utils import bind_physics_material, clone, get_current_stage
 from isaaclab.utils import configclass
 from leisaac.assets.robots.lerobot import SO101_FOLLOWER_CFG
 from leisaac.assets.scenes.kitchen import PACKAGE_PICKUP_CFG
 from leisaac.utils.constant import ASSETS_ROOT
-from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, Vt
+from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
 from ..template import (
     SingleArmObservationsCfg,
@@ -216,85 +215,67 @@ def _spawn_scene_with_physics(prim_path, cfg, translation=None, orientation=None
     return prim
 
 
-# Deformable Pillow_01 uses the authored Pillow_01.usda mesh (same silhouette
-# as the rigid Pillow_02 in scene.usda). The raw mesh has ~10.8k vertices,
-# which hangs PhysX's volume tetrahedralizer at spawn -- so we lean on
-# `DeformableBodyPropertiesCfg.collision_simplification_target_triangle_count`
-# to have PhysX simplify the collision mesh before tessellation, and set a
-# low `simulation_hexahedral_resolution` to keep the tet count manageable.
+# Deformable Pillow_01 reuses the authored Pillow_01.usda silhouette (same
+# shape as the rigid Pillow_02 in scene.usda). The raw mesh has ~10.8k
+# vertices, and IsaacLab's volume deformable path feeds the full mesh into
+# `pytetwild.tetrahedralize(..., simplify=False)` -- observed to hang.
 #
-# We also bake the 0.003 scale into the mesh vertices instead of applying it
-# on the Xform: PhysX cooks the tet mesh from the raw mesh points, so leaving
-# scale on the Xform would produce tetrahedra 300x too big and physics would
-# behave like a giant sluggish pillow. Baking the scale is done by the
-# `_spawn_pillow_deformable` hook below.
+# Fix: at spawn time we load the mesh, take its convex hull via trimesh
+# (out-of-box, no extra deps), and hand the ~100-300-vertex hull to
+# IsaacLab's `_spawn_mesh_geom_from_mesh`. That helper drives the whole
+# deformable pipeline (creates Xform + Mesh, calls
+# `define_deformable_body_properties` which runs pytetwild, spawns +
+# binds the physics material). The hull preserves the rounded-box pillow
+# silhouette; you lose surface folds/creases but pillows are largely
+# convex so the visual difference is minor.
 _PILLOW_01_USD = f"{ASSETS_ROOT}/scenes/chess/Pillow_01.usda"
 _PILLOW_01_BAKE_SCALE = 0.003
 _PILLOW_01_INIT_POS = (1.8736472600158607, 1.0, 0.85)
 _PILLOW_01_INIT_ROT = (1.0, 0.0, 0.0, 0.0)
 
 
-@clone
-def _spawn_pillow_deformable(prim_path, cfg, translation=None, orientation=None):
-    """Spawn Pillow_01.usda as a deformable body with a baked-in mesh scale.
+def _load_pillow_convex_hull(usd_path: str, scale: float):
+    """Load Pillow_XX.usda, triangulate + take convex hull, scale to meters."""
+    import trimesh
 
-    Sequence:
-      1. Suppress `deformable_props` / `physics_material` / `mass_props` / cfg
-         `scale` on the base `spawn_from_usd` -- we handle those ourselves.
-      2. Bake `_PILLOW_01_BAKE_SCALE` into every vertex of the spawned mesh.
-         The Xform stays at scale=1, so PhysX cooks tets in meter units.
-      3. Apply the deformable body schema (which triggers PhysX's collision
-         simplification + hex tessellation using the simplification params
-         set on `cfg.deformable_props`).
-      4. Spawn + bind the deformable body physics material.
-    """
-    deformable_props = cfg.deformable_props
-    physics_material = cfg.physics_material
-    mass_props = cfg.mass_props
-    orig_scale = cfg.scale
-    cfg.deformable_props = None
-    cfg.physics_material = None
-    cfg.mass_props = None
-    cfg.scale = None
-    try:
-        prim = spawn_from_usd(prim_path, cfg, translation, orientation)
-    finally:
-        cfg.deformable_props = deformable_props
-        cfg.physics_material = physics_material
-        cfg.mass_props = mass_props
-        cfg.scale = orig_scale
-
-    stage = get_current_stage()
-    top_prim = stage.GetPrimAtPath(prim_path)
-    if not top_prim.IsValid():
-        return prim
-
-    # Find the single Mesh under the pillow prim and bake the scale into its
-    # points. Pillow_01.usda has exactly one Mesh, so no multi-mesh deactivation
-    # dance is needed (unlike the old bag USDZ).
+    stage = Usd.Stage.Open(usd_path)
     mesh_prim = None
-    for descendant in Usd.PrimRange(top_prim):
-        if descendant.IsA(UsdGeom.Mesh):
-            mesh_prim = descendant
+    for prim in stage.Traverse():
+        if prim.IsA(UsdGeom.Mesh):
+            mesh_prim = UsdGeom.Mesh(prim)
             break
     if mesh_prim is None:
-        return prim
+        raise RuntimeError(f"No Mesh found under any prim in '{usd_path}'.")
 
-    s = _PILLOW_01_BAKE_SCALE
-    mesh_geom = UsdGeom.Mesh(mesh_prim)
-    points = mesh_geom.GetPointsAttr().Get()
-    scaled = Vt.Vec3fArray([Gf.Vec3f(p[0] * s, p[1] * s, p[2] * s) for p in points])
-    mesh_geom.GetPointsAttr().Set(scaled)
+    points = mesh_prim.GetPointsAttr().Get()
+    fvc = mesh_prim.GetFaceVertexCountsAttr().Get()
+    fvi = list(mesh_prim.GetFaceVertexIndicesAttr().Get())
 
-    if deformable_props is not None:
-        sim_schemas.define_deformable_body_properties(prim_path, deformable_props, stage)
+    # Fan-triangulate mixed-poly faces (quads / n-gons -> tris).
+    tris = []
+    idx = 0
+    for count in fvc:
+        for k in range(1, count - 1):
+            tris.append([fvi[idx], fvi[idx + k], fvi[idx + k + 1]])
+        idx += count
 
-    if physics_material is not None:
-        material_path = f"{prim_path}/physics_material"
-        physics_material.func(material_path, physics_material)
-        bind_physics_material(prim_path, material_path, stage=stage)
+    verts = [[p[0] * scale, p[1] * scale, p[2] * scale] for p in points]
+    mesh = trimesh.Trimesh(vertices=verts, faces=tris, process=True)
+    # Convex hull is our free, out-of-box simplification: no dep on
+    # fast-simplification or open3d. Typical hull for a pillow mesh is
+    # a couple hundred vertices, safe for pytetwild.
+    return mesh.convex_hull
 
-    return prim
+
+@clone
+def _spawn_pillow_deformable(prim_path, cfg, translation=None, orientation=None):
+    """Spawn Pillow_01 as a deformable body from a decimated convex hull."""
+    from isaaclab.sim.spawners.meshes.meshes import _spawn_mesh_geom_from_mesh
+
+    mesh = _load_pillow_convex_hull(_PILLOW_01_USD, _PILLOW_01_BAKE_SCALE)
+    stage = get_current_stage()
+    _spawn_mesh_geom_from_mesh(prim_path, cfg, mesh, translation, orientation, stage=stage)
+    return stage.GetPrimAtPath(prim_path)
 
 
 @configclass
@@ -331,42 +312,37 @@ class PackagePickupSceneCfg(SingleArmTaskSceneCfg):
     )
 
     # Volume deformable Pillow_01 -- same pillow silhouette as the rigid
-    # Pillow_02 in scene.usda. The custom `_spawn_pillow_deformable` bakes the
-    # 0.003 mesh scale into vertex points, then applies the deformable schema.
+    # Pillow_02 in scene.usda, but reduced to a convex hull at spawn time
+    # so pytetwild doesn't choke on the raw 10.7k-vertex mesh (see
+    # `_spawn_pillow_deformable` above).
     #
-    # The two `collision_simplification_*` params + a low
-    # `simulation_hexahedral_resolution` are what let PhysX handle the 10.7k
-    # source vertices: it simplifies the collision mesh to ~400 tris, then
-    # tessellates into ~5^3 hex cells (~125 tets) for simulation. Bump these
-    # numbers up if the pillow looks too blobby; drop them if it hangs again.
+    # Uses a MeshCuboidCfg-style base (any MeshCfg with deformable_props +
+    # DeformableBodyMaterialCfg is accepted by `_spawn_mesh_geom_from_mesh`);
+    # `size` here is a required-field placeholder -- the actual geometry
+    # comes from the pillow mesh loaded in the spawn hook, not from `size`.
     Pillow_01: DeformableObjectCfg = DeformableObjectCfg(
         prim_path="{ENV_REGEX_NS}/Pillow_01",
-        spawn=sim_utils.UsdFileCfg(
-            usd_path=_PILLOW_01_USD,
+        spawn=sim_utils.MeshCuboidCfg(
+            size=(0.001, 0.001, 0.001),  # unused (hook overrides the mesh)
             func=_spawn_pillow_deformable,
             deformable_props=sim_utils.DeformableBodyPropertiesCfg(
                 rest_offset=0.0,
                 contact_offset=0.0005,
                 solver_position_iteration_count=16,
                 self_collision=False,
-                simulation_hexahedral_resolution=5,
-                collision_simplification=True,
-                collision_simplification_remeshing=True,
-                collision_simplification_target_triangle_count=400,
+                mass=0.15,
             ),
             physics_material=sim_utils.DeformableBodyMaterialCfg(
-                # Soft-pillow tuning: low Young's modulus so the pillow squishes
-                # under the gripper; moderate Poisson's ratio so volume is mostly
-                # preserved; high friction so the gripper doesn't slip.
-                # `density` is how mass gets set on a deformable (there's no
-                # mass field on DeformableBodyPropertiesCfg in this API);
-                # 300 kg/m^3 gives roughly 100-200 g for pillow-sized volumes.
-                density=300.0,
+                # Soft-pillow tuning: low Young's modulus so the pillow
+                # squishes under the gripper; moderate Poisson's ratio so
+                # volume is mostly preserved; high friction so the gripper
+                # doesn't slip.
                 youngs_modulus=5e4,
                 poissons_ratio=0.3,
                 dynamic_friction=0.9,
                 elasticity_damping=0.05,
             ),
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.85, 0.6, 0.6)),
         ),
         init_state=DeformableObjectCfg.InitialStateCfg(
             pos=_PILLOW_01_INIT_POS,
