@@ -30,3 +30,11 @@ CHESS_CFG = AssetBaseCfg(
         usd_path=CHESS_USD_PATH,
     )
 )
+
+PACKAGE_PICKUP_USD_PATH = str(SCENES_ROOT / "chess" / "scene.usda")
+
+PACKAGE_PICKUP_CFG = AssetBaseCfg(
+    spawn=sim_utils.UsdFileCfg(
+        usd_path=PACKAGE_PICKUP_USD_PATH,
+    )
+)

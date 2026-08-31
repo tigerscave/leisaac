@@ -25,7 +25,7 @@ SO101_FOLLOWER_CFG = ArticulationCfg(
         # between the gripper fingertips and small objects (chess pieces,
         # cubes). Applied via apply_nested to all descendant colliders.
         collision_props=sim_utils.CollisionPropertiesCfg(
-            contact_offset=0.001,
+            contact_offset=0.0002,
             rest_offset=0.0,
         ),
     ),
