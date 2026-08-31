@@ -224,7 +224,10 @@ def _spawn_scene_with_physics(prim_path, cfg, translation=None, orientation=None
 # is needed (unlike the old bag USDZ). Volume (not surface) deformable: a
 # pillow is a squishy blob, not a thin shell.
 _PILLOW_01_USD = f"{ASSETS_ROOT}/scenes/chess/Pillow_01.usda"
-_PILLOW_01_INIT_POS = (1.95, 1.2, 0.65)
+# Mirror Pillow_02's authored X/Z (from scene.usda), with Y forced to 1.0 so
+# the two pillows sit on the same X/Z line but the deformable one is on the
+# arm side. Update these if you drag Pillow_02 in the GUI.
+_PILLOW_01_INIT_POS = (1.8736472600158607, 1.0, 0.6099784787282122)
 _PILLOW_01_INIT_ROT = (1.0, 0.0, 0.0, 0.0)
 
 
